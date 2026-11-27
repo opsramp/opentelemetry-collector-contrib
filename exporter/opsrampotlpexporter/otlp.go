@@ -241,6 +241,7 @@ func (e *opsrampOTLPExporter) start(ctx context.Context, host component.Host) (e
 			e.config.ClientConfig.TLS.ServerName = serverName
 		}
 	}
+	configuredServerName := e.config.ClientConfig.TLS.ServerName
 
 	// Save original TLS settings — we handle TLS manually in the dialer so that
 	// gRPC's own TLS+proxy interception is bypassed completely. By forcing
@@ -275,10 +276,7 @@ func (e *opsrampOTLPExporter) start(ctx context.Context, host component.Host) (e
 					if originalInsecure {
 						return conn, nil
 					}
-					serverName := dialAddr
-					if colonIdx := strings.LastIndex(dialAddr, ":"); colonIdx != -1 {
-						serverName = dialAddr[:colonIdx]
-					}
+					serverName := tlsServerName(configuredServerName, dialAddr)
 					tlsConn := tls.Client(conn, &tls.Config{
 						ServerName:         serverName,
 						InsecureSkipVerify: originalSkipVerify, // #nosec G402
@@ -439,14 +437,7 @@ func (e *opsrampOTLPExporter) start(ctx context.Context, host component.Host) (e
 				}
 
 				// Manual TLS handshake over the proxy tunnel.
-				// Prefer the configured ServerName (hostname) over the resolved IP in dialAddr.
-				serverName := e.config.ClientConfig.TLS.ServerName
-				if serverName == "" {
-					serverName = dialAddr
-					if colonIdx := strings.LastIndex(dialAddr, ":"); colonIdx != -1 {
-						serverName = dialAddr[:colonIdx]
-					}
-				}
+				serverName := tlsServerName(configuredServerName, dialAddr)
 				tlsConn := tls.Client(tunnelConn, &tls.Config{
 					ServerName:         serverName,
 					InsecureSkipVerify: originalSkipVerify, // #nosec G402
@@ -960,6 +951,16 @@ func endpointServerName(endpoint string) string {
 		return strings.Trim(h, "[]")
 	}
 	return strings.Trim(host, "[]")
+}
+
+// tlsServerName returns the name used for SNI and certificate verification.
+// gRPC hands the dialer a resolved IP, so the endpoint hostname is preferred;
+// the dial address is only used when no hostname is known.
+func tlsServerName(configured, dialAddr string) string {
+	if configured != "" {
+		return configured
+	}
+	return endpointServerName(dialAddr)
 }
 
 func initLogger() *zap.Logger {

@@ -15,9 +15,13 @@
 package opsrampotlpexporter
 
 import (
+	"bufio"
 	"context"
+	"crypto/tls"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -735,9 +739,209 @@ func TestGetAuthToken(t *testing.T) {
 		ClientID:        "mamRxRJB796HYtWYxqeDzeEXCKSswnsr",
 		ClientSecret:    "Da2achZqvHF7tKDaSP3FCkHE2PKcY6twRxwZEnEYQHc5GADgHy5VZDBxdeKhNbrw",
 	}
-	token, err := getAuthToken(cfg)
+	token, err := getAuthToken(cfg, TLSOptions{})
 	assert.Nil(t, err)
 	fmt.Println(token)
+}
+
+// serveConns runs handle for every connection accepted on ln. On test cleanup
+// it closes the listener and all connections, then waits for the handlers.
+func serveConns(t *testing.T, ln net.Listener, handle func(net.Conn)) {
+	var (
+		mu     sync.Mutex
+		conns  []net.Conn
+		closed bool
+		wg     sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			if closed {
+				mu.Unlock()
+				_ = conn.Close()
+				continue
+			}
+			conns = append(conns, conn)
+			wg.Add(1)
+			mu.Unlock()
+			go func() {
+				defer wg.Done()
+				defer conn.Close()
+				handle(conn)
+			}()
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		mu.Lock()
+		closed = true
+		for _, conn := range conns {
+			_ = conn.Close()
+		}
+		mu.Unlock()
+		wg.Wait()
+	})
+}
+
+// startSNIRecorder runs a TLS server that reports the SNI of each handshake.
+func startSNIRecorder(t *testing.T) (string, <-chan string) {
+	_, currentFile, _, _ := runtime.Caller(0)
+	testdataDir := filepath.Join(filepath.Dir(currentFile), "testdata")
+	cert, err := tls.LoadX509KeyPair(filepath.Join(testdataDir, "test_cert.pem"), filepath.Join(testdataDir, "test_key.pem"))
+	require.NoError(t, err)
+
+	sni := make(chan string, 1)
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			select {
+			case sni <- hello.ServerName:
+			default:
+			}
+			return &cert, nil
+		},
+	})
+	require.NoError(t, err)
+	serveConns(t, ln, func(conn net.Conn) {
+		_ = conn.(*tls.Conn).Handshake()
+	})
+	return ln.Addr().String(), sni
+}
+
+// startConnectProxy runs an HTTP CONNECT proxy that tunnels every request to
+// upstreamAddr and reports the CONNECT target it was asked for.
+func startConnectProxy(t *testing.T, upstreamAddr string) (string, <-chan string) {
+	targets := make(chan string, 1)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	serveConns(t, ln, func(conn net.Conn) {
+		br := bufio.NewReader(conn)
+		req, err := http.ReadRequest(br)
+		if err != nil || req.Method != http.MethodConnect {
+			return
+		}
+		select {
+		case targets <- req.Host:
+		default:
+		}
+		upstream, err := net.Dial("tcp", upstreamAddr)
+		if err != nil {
+			return
+		}
+		defer upstream.Close()
+		if _, err := conn.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n")); err != nil {
+			return
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _ = io.Copy(upstream, br)
+			_ = upstream.Close()
+		}()
+		_, _ = io.Copy(conn, upstream)
+		_ = conn.Close()
+		<-done
+	})
+	return ln.Addr().String(), targets
+}
+
+func TestTLSUsesConfiguredServerName(t *testing.T) {
+	const serverName = "logs.example.test"
+
+	startExporter := func(t *testing.T, endpoint, tlsServerName string) {
+		cfg := NewFactory().CreateDefaultConfig().(*Config)
+		cfg.ClientConfig = configgrpc.ClientConfig{
+			Endpoint: endpoint,
+			TLS: configtls.ClientConfig{
+				ServerName:         tlsServerName,
+				InsecureSkipVerify: true,
+			},
+		}
+		exp := &opsrampOTLPExporter{config: cfg, settings: componenttest.NewNopTelemetrySettings()}
+		require.NoError(t, exp.start(context.Background(), componenttest.NewNopHost()))
+		t.Cleanup(func() { assert.NoError(t, exp.shutdown(context.Background())) })
+		exp.clientConn.Connect()
+	}
+	receive := func(t *testing.T, ch <-chan string, what string) string {
+		select {
+		case got := <-ch:
+			return got
+		case <-time.After(30 * time.Second):
+			t.Fatalf("timed out waiting for %s", what)
+			return ""
+		}
+	}
+
+	t.Run("direct", func(t *testing.T) {
+		serverAddr, sni := startSNIRecorder(t)
+		// The dialer receives this IP, as it does after gRPC resolves a hostname endpoint.
+		startExporter(t, serverAddr, serverName)
+		assert.Equal(t, serverName, receive(t, sni, "TLS handshake"))
+	})
+
+	// The agent configures only a hostname endpoint; gRPC resolves it and
+	// hands the dialer an IP, so the name must come from the endpoint.
+	t.Run("direct, name taken from hostname endpoint", func(t *testing.T) {
+		serverAddr, sni := startSNIRecorder(t)
+		_, port, err := net.SplitHostPort(serverAddr)
+		require.NoError(t, err)
+		startExporter(t, net.JoinHostPort("localhost", port), "")
+		assert.Equal(t, "localhost", receive(t, sni, "TLS handshake"))
+	})
+
+	t.Run("proxy", func(t *testing.T) {
+		serverAddr, sni := startSNIRecorder(t)
+		proxyAddr, targets := startConnectProxy(t, serverAddr)
+		t.Setenv("HTTPS_PROXY", "http://"+proxyAddr)
+		t.Setenv("NO_PROXY", "")
+		t.Setenv("no_proxy", "")
+
+		// Loopback targets bypass the proxy, so use a non-loopback address that is never dialed directly.
+		const endpoint = "192.0.2.1:443"
+		startExporter(t, endpoint, serverName)
+		assert.Equal(t, endpoint, receive(t, targets, "proxy CONNECT"))
+		assert.Equal(t, serverName, receive(t, sni, "TLS handshake"))
+	})
+}
+
+func TestTLSServerName(t *testing.T) {
+	tests := []struct {
+		name       string
+		configured string
+		dialAddr   string
+		want       string
+	}{
+		{name: "hostname wins over resolved address", configured: "logs.example.test", dialAddr: "10.0.0.5:443", want: "logs.example.test"},
+		{name: "falls back to IPv4 dial host", dialAddr: "10.0.0.5:443", want: "10.0.0.5"},
+		{name: "falls back to IPv6 dial host without brackets", dialAddr: "[::1]:443", want: "::1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, tlsServerName(tt.configured, tt.dialAddr))
+		})
+	}
+}
+
+func TestEndpointServerName(t *testing.T) {
+	tests := []struct {
+		endpoint string
+		want     string
+	}{
+		{endpoint: "logs.example.test:443", want: "logs.example.test"},
+		{endpoint: "https://logs.example.test:443/v1/logs", want: "logs.example.test"},
+		{endpoint: "logs.example.test", want: "logs.example.test"},
+		{endpoint: "[2001:db8::1]:443", want: "2001:db8::1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.endpoint, func(t *testing.T) {
+			assert.Equal(t, tt.want, endpointServerName(tt.endpoint))
+		})
+	}
 }
 
 func TestSkipExpiredLogs(t *testing.T) {
