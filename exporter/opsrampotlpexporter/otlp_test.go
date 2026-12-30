@@ -229,11 +229,7 @@ func TestSendTraces(t *testing.T) {
 			"header", Value: "header-value"},
 		},
 	}
-	cfg.Security = SecuritySettings{
-		OAuthServiceURL: "https://asura.opsramp.net/auth/oauth/token?agent=true",
-		ClientID:        "mamRxRJB796HYtWYxqeDzeEXCKSswnsr",
-		ClientSecret:    "Da2achZqvHF7tKDaSP3FCkHE2PKcY6twRxwZEnEYQHc5GADgHy5VZDBxdeKhNbrw",
-	}
+	cfg.Security = testSecuritySettings(t)
 	set := exportertest.NewNopSettings(opsrampmetadata.Type)
 	set.BuildInfo.Description = "Collector"
 	set.BuildInfo.Version = "1.2.3test"
@@ -325,11 +321,7 @@ func TestSendTracesWhenEndpointHasHttpScheme(t *testing.T) {
 			// Start an OTLP exporter and point to the receiver.
 			factory := NewFactory()
 			cfg := factory.CreateDefaultConfig().(*Config)
-			cfg.Security = SecuritySettings{
-				OAuthServiceURL: "https://asura.opsramp.net/auth/oauth/token?agent=true",
-				ClientID:        "mamRxRJB796HYtWYxqeDzeEXCKSswnsr",
-				ClientSecret:    "Da2achZqvHF7tKDaSP3FCkHE2PKcY6twRxwZEnEYQHc5GADgHy5VZDBxdeKhNbrw",
-			}
+			cfg.Security = testSecuritySettings(t)
 			cfg.ClientConfig = test.gRPCClientSettings
 			cfg.ClientConfig.Endpoint = test.scheme + ln.Addr().String()
 			if test.useTLS {
@@ -386,11 +378,7 @@ func TestSendMetrics(t *testing.T) {
 			"header", Value: "header-value"},
 		},
 	}
-	cfg.Security = SecuritySettings{
-		OAuthServiceURL: "https://asura.opsramp.net/auth/oauth/token?agent=true",
-		ClientID:        "mamRxRJB796HYtWYxqeDzeEXCKSswnsr",
-		ClientSecret:    "Da2achZqvHF7tKDaSP3FCkHE2PKcY6twRxwZEnEYQHc5GADgHy5VZDBxdeKhNbrw",
-	}
+	cfg.Security = testSecuritySettings(t)
 	set := exportertest.NewNopSettings(opsrampmetadata.Type)
 	set.BuildInfo.Description = "Collector"
 	set.BuildInfo.Version = "1.2.3test"
@@ -464,11 +452,7 @@ func TestSendTraceDataServerDownAndUp(t *testing.T) {
 		// Do not rely on external retry logic here, if that is intended set InitialInterval to 100ms.
 		WaitForReady: true,
 	}
-	cfg.Security = SecuritySettings{
-		OAuthServiceURL: "https://asura.opsramp.net/auth/oauth/token?agent=true",
-		ClientID:        "mamRxRJB796HYtWYxqeDzeEXCKSswnsr",
-		ClientSecret:    "Da2achZqvHF7tKDaSP3FCkHE2PKcY6twRxwZEnEYQHc5GADgHy5VZDBxdeKhNbrw",
-	}
+	cfg.Security = testSecuritySettings(t)
 
 	set := exportertest.NewNopSettings(opsrampmetadata.Type)
 	exp, err := factory.CreateTraces(context.Background(), set, cfg)
@@ -527,11 +511,7 @@ func TestSendTraceDataServerStartWhileRequest(t *testing.T) {
 			Insecure: true,
 		},
 	}
-	cfg.Security = SecuritySettings{
-		OAuthServiceURL: "https://asura.opsramp.net/auth/oauth/token?agent=true",
-		ClientID:        "mamRxRJB796HYtWYxqeDzeEXCKSswnsr",
-		ClientSecret:    "Da2achZqvHF7tKDaSP3FCkHE2PKcY6twRxwZEnEYQHc5GADgHy5VZDBxdeKhNbrw",
-	}
+	cfg.Security = testSecuritySettings(t)
 	set := exportertest.NewNopSettings(opsrampmetadata.Type)
 	exp, err := factory.CreateTraces(context.Background(), set, cfg)
 	require.NoError(t, err)
@@ -583,11 +563,7 @@ func TestSendTracesOnResourceExhaustion(t *testing.T) {
 			Insecure: true,
 		},
 	}
-	cfg.Security = SecuritySettings{
-		OAuthServiceURL: "https://asura.opsramp.net/auth/oauth/token?agent=true",
-		ClientID:        "mamRxRJB796HYtWYxqeDzeEXCKSswnsr",
-		ClientSecret:    "Da2achZqvHF7tKDaSP3FCkHE2PKcY6twRxwZEnEYQHc5GADgHy5VZDBxdeKhNbrw",
-	}
+	cfg.Security = testSecuritySettings(t)
 	set := exportertest.NewNopSettings(opsrampmetadata.Type)
 	exp, err := factory.CreateTraces(context.Background(), set, cfg)
 	require.NoError(t, err)
@@ -666,11 +642,7 @@ func TestSendLogData(t *testing.T) {
 			Insecure: true,
 		},
 	}
-	cfg.Security = SecuritySettings{
-		OAuthServiceURL: "https://asura.opsramp.net/auth/oauth/token?agent=true",
-		ClientID:        "mamRxRJB796HYtWYxqeDzeEXCKSswnsr",
-		ClientSecret:    "Da2achZqvHF7tKDaSP3FCkHE2PKcY6twRxwZEnEYQHc5GADgHy5VZDBxdeKhNbrw",
-	}
+	cfg.Security = testSecuritySettings(t)
 	set := exportertest.NewNopSettings(opsrampmetadata.Type)
 	set.BuildInfo.Description = "Collector"
 	set.BuildInfo.Version = "1.2.3test"
@@ -730,14 +702,10 @@ func TestRegexp(t *testing.T) {
 }
 
 func TestGetAuthToken(t *testing.T) {
-	cfg := SecuritySettings{
-		OAuthServiceURL: "https://asura.opsramp.net/auth/oauth/token?agent=true",
-		ClientID:        "mamRxRJB796HYtWYxqeDzeEXCKSswnsr",
-		ClientSecret:    "Da2achZqvHF7tKDaSP3FCkHE2PKcY6twRxwZEnEYQHc5GADgHy5VZDBxdeKhNbrw",
-	}
-	token, err := getAuthToken(cfg)
-	assert.Nil(t, err)
-	fmt.Println(token)
+	cfg := testSecuritySettings(t)
+	token, err := getAuthToken(cfg, TLSOptions{})
+	assert.NoError(t, err)
+	assert.Equal(t, "test-token", token)
 }
 
 func TestSkipExpiredLogs(t *testing.T) {

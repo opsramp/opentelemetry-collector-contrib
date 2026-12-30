@@ -52,11 +52,7 @@ func TestCreateMetricsExporter(t *testing.T) {
 	factory := NewFactory()
 	cfg := factory.CreateDefaultConfig().(*Config)
 	cfg.ClientConfig.Endpoint = testutil.GetAvailableLocalAddress(t)
-	cfg.Security = SecuritySettings{
-		OAuthServiceURL: "https://asura.opsramp.net/auth/oauth/token?agent=true",
-		ClientID:        "mamRxRJB796HYtWYxqeDzeEXCKSswnsr",
-		ClientSecret:    "Da2achZqvHF7tKDaSP3FCkHE2PKcY6twRxwZEnEYQHc5GADgHy5VZDBxdeKhNbrw",
-	}
+	cfg.Security = testSecuritySettings(t)
 
 	set := exportertest.NewNopSettings(metadata.Type)
 	oexp, err := factory.CreateMetrics(context.Background(), set, cfg)
@@ -194,6 +190,7 @@ func TestCreateTracesExporter(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			factory := NewFactory()
 			set := exportertest.NewNopSettings(metadata.Type)
+			tt.config.Security = testSecuritySettings(t)
 			consumer, err := factory.CreateTraces(context.Background(), set, &tt.config)
 			if tt.mustFailOnCreate {
 				assert.NotNil(t, err)
@@ -221,6 +218,7 @@ func TestCreateLogsExporter(t *testing.T) {
 	factory := NewFactory()
 	cfg := factory.CreateDefaultConfig().(*Config)
 	cfg.ClientConfig.Endpoint = testutil.GetAvailableLocalAddress(t)
+	cfg.Security = testSecuritySettings(t)
 
 	set := exportertest.NewNopSettings(metadata.Type)
 	oexp, err := factory.CreateLogs(context.Background(), set, cfg)

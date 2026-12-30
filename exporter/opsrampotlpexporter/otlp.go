@@ -194,16 +194,6 @@ func getAuthToken(cfg SecuritySettings, tlsOpts TLSOptions) (string, error) {
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	resp, err := client.Do(request)
 	if err != nil {
-		// Only fallback to TLS disabled mode if InsecureSkipVerify wasn't already true
-		// and the error is TLS-related
-		if !tlsOpts.InsecureSkipVerify &&
-			(strings.Contains(err.Error(), "x509: certificate signed by unknown authority") ||
-				strings.Contains(err.Error(), "TLS handshake timeout") ||
-				strings.Contains(err.Error(), "certificate") ||
-				strings.Contains(err.Error(), "tls:")) {
-			// Retry with TLS verification disabled as a fallback
-			return getAuthTokenWithTlsDisabled(cfg)
-		}
 		tokenRenewInProgress = false
 		return "", err
 	}
@@ -265,8 +255,9 @@ func (e *opsrampOTLPExporter) start(ctx context.Context, host component.Host) (e
 			grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
 				dialAddr := sanitizeDialAddress(addr)
 
-				// establishTLSConnection wraps a raw TCP dialer with a TLS handshake,
-				// falling back to InsecureSkipVerify on x509 errors when allowed.
+				// establishTLSConnection wraps a raw TCP dialer with a TLS handshake.
+				// A failed handshake is never retried unverified or in plaintext, as
+				// that would expose the access token and telemetry.
 				establishTLSConnection := func(dialAddr string, redial func() (net.Conn, error)) (net.Conn, error) {
 					conn, err := redial()
 					if err != nil {
@@ -275,42 +266,12 @@ func (e *opsrampOTLPExporter) start(ctx context.Context, host component.Host) (e
 					if originalInsecure {
 						return conn, nil
 					}
-					serverName := dialAddr
-					if colonIdx := strings.LastIndex(dialAddr, ":"); colonIdx != -1 {
-						serverName = dialAddr[:colonIdx]
-					}
 					tlsConn := tls.Client(conn, &tls.Config{
-						ServerName:         serverName,
-						InsecureSkipVerify: originalSkipVerify, // #nosec G402
+						ServerName:         tlsServerName(e.config.ClientConfig.TLS.ServerName, dialAddr),
+						InsecureSkipVerify: originalSkipVerify, // #nosec G402 -- explicit user configuration
 					})
 					if err := tlsConn.HandshakeContext(ctx); err != nil {
 						conn.Close()
-						if originalSkipVerify {
-							e.settings.Logger.Warn("TLS handshake failed (InsecureSkipVerify=true), bypassing TLS",
-								zap.String("addr", dialAddr), zap.Error(err))
-							conn, err = redial()
-							if err != nil {
-								return nil, err
-							}
-							return conn, nil
-						}
-						if strings.Contains(err.Error(), "x509:") {
-							e.settings.Logger.Warn("TLS x509 error, retrying with InsecureSkipVerify",
-								zap.String("addr", dialAddr), zap.Error(err))
-							conn, err = redial()
-							if err != nil {
-								return nil, err
-							}
-							tlsConn = tls.Client(conn, &tls.Config{
-								ServerName:         serverName,
-								InsecureSkipVerify: true, // #nosec G402
-							})
-							if err := tlsConn.HandshakeContext(ctx); err != nil {
-								conn.Close()
-								return nil, fmt.Errorf("TLS handshake failed (InsecureSkipVerify fallback): %w", err)
-							}
-							return tlsConn, nil
-						}
 						return nil, fmt.Errorf("TLS handshake failed: %w", err)
 					}
 					e.settings.Logger.Debug("TLS established (direct)",
@@ -439,29 +400,12 @@ func (e *opsrampOTLPExporter) start(ctx context.Context, host component.Host) (e
 				}
 
 				// Manual TLS handshake over the proxy tunnel.
-				// Prefer the configured ServerName (hostname) over the resolved IP in dialAddr.
-				serverName := e.config.ClientConfig.TLS.ServerName
-				if serverName == "" {
-					serverName = dialAddr
-					if colonIdx := strings.LastIndex(dialAddr, ":"); colonIdx != -1 {
-						serverName = dialAddr[:colonIdx]
-					}
-				}
 				tlsConn := tls.Client(tunnelConn, &tls.Config{
-					ServerName:         serverName,
-					InsecureSkipVerify: originalSkipVerify, // #nosec G402
+					ServerName:         tlsServerName(e.config.ClientConfig.TLS.ServerName, dialAddr),
+					InsecureSkipVerify: originalSkipVerify, // #nosec G402 -- explicit user configuration
 				})
 				if err := tlsConn.HandshakeContext(ctx); err != nil {
 					tunnelConn.Close()
-					if originalSkipVerify {
-						e.settings.Logger.Warn("TLS via proxy failed (InsecureSkipVerify=true), bypassing TLS",
-							zap.String("target", dialAddr), zap.Error(err))
-						tunnelConn, err = establishProxyTunnel()
-						if err != nil {
-							return nil, err
-						}
-						return tunnelConn, nil
-					}
 					return nil, fmt.Errorf("TLS handshake via proxy failed: %w", err)
 				}
 				e.settings.Logger.Debug("TLS established (via proxy)",
@@ -536,11 +480,9 @@ func (e *opsrampOTLPExporter) reconnectWithTLS(ctx context.Context) error {
 		e.clientConn = nil
 	}
 
-	// Force TLS for reconnection: Insecure=false, InsecureSkipVerify=true
+	// Force TLS for reconnection, keeping the configured verification setting.
 	e.config.ClientConfig.TLS.Insecure = false
-	e.config.ClientConfig.TLS.InsecureSkipVerify = true
 	e.originalInsecure = false
-	e.originalSkipVerify = true
 
 	// Release lock before calling start() — start() writes e.traceExporter,
 	// e.metricExporter, e.logExporter, e.metadata, e.callOptions without
@@ -803,61 +745,17 @@ func (e *opsrampOTLPExporter) skipExpired(ld plog.Logs) {
 	}
 }
 
-func getAuthTokenWithTlsDisabled(cfg SecuritySettings) (string, error) {
-	client := &http.Client{
-		Transport: &http.Transport{
-			Proxy: func(req *http.Request) (*url.URL, error) {
-				return httpproxy.FromEnvironment().ProxyFunc()(req.URL)
-			},
-			DialContext: (&net.Dialer{
-				Timeout:   30 * time.Second,
-				KeepAlive: 30 * time.Second,
-			}).DialContext,
-			ForceAttemptHTTP2:     true,
-			MaxIdleConns:          100,
-			IdleConnTimeout:       90 * time.Second,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ExpectContinueTimeout: 1 * time.Second,
-			TLSClientConfig:       &tls.Config{InsecureSkipVerify: true},
-		},
+// tlsServerName returns the name to verify the server certificate against. gRPC
+// resolves the endpoint before dialing, so dialAddr usually holds an IP address
+// that the certificate does not list; the configured hostname takes precedence.
+func tlsServerName(configured, dialAddr string) string {
+	if configured != "" {
+		return configured
 	}
-
-	form := url.Values{}
-	form.Set("client_id", cfg.ClientID)
-	form.Set("client_secret", cfg.ClientSecret)
-	form.Set("grant_type", "client_credentials")
-
-	req, err := http.NewRequest("POST", cfg.OAuthServiceURL, bytes.NewBufferString(form.Encode()))
-	if err != nil {
-		return "", err
+	if host, _, err := net.SplitHostPort(dialAddr); err == nil {
+		return host
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", err
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("AUTH_DIAG: OAuth (TLS disabled) token request failed with status=%d body=%s", resp.StatusCode, string(body))
-	}
-
-	if err := json.Unmarshal(body, &credentials); err != nil {
-		return "", err
-	}
-
-	if credentials.AccessToken == "" {
-		return "", fmt.Errorf("AUTH_DIAG: OAuth (TLS disabled) returned empty access_token, response body=%s", string(body))
-	}
-
-	return credentials.AccessToken, nil
+	return dialAddr
 }
 
 func basicAuth(username, password string) string {
